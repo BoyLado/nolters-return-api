@@ -11,6 +11,12 @@ const DAMAGE_REPORT_WINDOW_HOURS = 48;
 const MAX_REQUEST_ITEMS = 100;
 const MAX_BODY_BYTES = 64 * 1024;
 
+// Holiday return extension:
+// Orders placed Nov 1 - Dec 31, 2026 may be requested for return until Jan 15, 2027.
+const HOLIDAY_ORDER_START_MS = Date.parse("2026-11-01T00:00:00.000Z");
+const HOLIDAY_ORDER_END_MS = Date.parse("2026-12-31T23:59:59.999Z");
+const HOLIDAY_RETURN_DEADLINE_MS = Date.parse("2027-01-15T23:59:59.999Z");
+
 const FINAL_SALE_TAGS = [
   "final-sale",
   "final sale",
@@ -85,6 +91,28 @@ function normalizeReason(value) {
   return String(value || "").trim().toLowerCase();
 }
 
+function isHolidayOrder(orderCreatedAt) {
+  if (!orderCreatedAt) return false;
+  const createdMs = new Date(orderCreatedAt).getTime();
+  if (!Number.isFinite(createdMs)) return false;
+
+  return createdMs >= HOLIDAY_ORDER_START_MS && createdMs <= HOLIDAY_ORDER_END_MS;
+}
+
+function getEffectiveReturnDeadlineMs(deliveredAt, orderCreatedAt) {
+  const deliveredMs = new Date(deliveredAt).getTime();
+  if (!Number.isFinite(deliveredMs)) return NaN;
+
+  const standardDeadlineMs =
+    deliveredMs + RETURN_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+
+  if (isHolidayOrder(orderCreatedAt)) {
+    return Math.max(standardDeadlineMs, HOLIDAY_RETURN_DEADLINE_MS);
+  }
+
+  return standardDeadlineMs;
+}
+
 function isWithinWindow(deliveredAt, milliseconds, now = Date.now()) {
   if (!deliveredAt) return false;
 
@@ -95,12 +123,19 @@ function isWithinWindow(deliveredAt, milliseconds, now = Date.now()) {
   return elapsed >= 0 && elapsed <= milliseconds;
 }
 
-function isWithinReturnWindow(deliveredAt, now) {
-  return isWithinWindow(
-    deliveredAt,
-    RETURN_WINDOW_DAYS * 24 * 60 * 60 * 1000,
-    now
-  );
+function isWithinReturnWindow(deliveredAt, now = Date.now(), orderCreatedAt = null) {
+  if (!deliveredAt) return false;
+
+  const deliveredMs = new Date(deliveredAt).getTime();
+  if (!Number.isFinite(deliveredMs)) return false;
+
+  // Item must already be delivered before it can be returned.
+  if (now < deliveredMs) return false;
+
+  const deadlineMs = getEffectiveReturnDeadlineMs(deliveredAt, orderCreatedAt);
+  if (!Number.isFinite(deadlineMs)) return false;
+
+  return now <= deadlineMs;
 }
 
 function isWithinDamageWindow(deliveredAt, now) {
@@ -525,7 +560,7 @@ async function fetchReturnableItems(orderId) {
    Used by BOTH lookup and submission.
    ============================================================ */
 
-function getItemEligibility(item, returnableItems, now) {
+function getItemEligibility(item, returnableItems, now, orderCreatedAt = null) {
   const candidates = returnableItems.filter(
     (candidate) => candidate.lineItemId === item.id
   );
@@ -537,13 +572,14 @@ function getItemEligibility(item, returnableItems, now) {
   );
 
   const withinWindowCandidates = candidates.filter((candidate) =>
-    isWithinReturnWindow(candidate.deliveredAt, now)
+    isWithinReturnWindow(candidate.deliveredAt, now, orderCreatedAt)
   );
 
   const eligibleCandidates = isFinalSaleItem(item)
     ? []
     : withinWindowCandidates;
 
+  const holidayOrder = isHolidayOrder(orderCreatedAt);
   let ineligibilityReason = "";
 
   if (isFinalSaleItem(item)) {
@@ -556,8 +592,9 @@ function getItemEligibility(item, returnableItems, now) {
     ineligibilityReason =
       "Not eligible yet — this item has not been marked as delivered.";
   } else if (!withinWindowCandidates.length) {
-    ineligibilityReason =
-      `The ${RETURN_WINDOW_DAYS}-day return window has ended.`;
+    ineligibilityReason = holidayOrder
+      ? "The holiday return request deadline (January 15, 2027) has passed."
+      : `The ${RETURN_WINDOW_DAYS}-day return window has ended.`;
   }
 
   const deliveryDates = deliveredCandidates
@@ -604,7 +641,8 @@ function serializeOrder(order, items, returnableItems, returns) {
       const eligibility = getItemEligibility(
         item,
         returnableItems,
-        now
+        now,
+        order.createdAt
       );
 
       return {
@@ -785,7 +823,7 @@ async function sendMerchantNotification({
         <tbody>${rows}</tbody>
       </table>
 
-      <p>Return window: ${RETURN_WINDOW_DAYS} days from delivery.</p>
+      <p>Return window: ${RETURN_WINDOW_DAYS} days from delivery (holiday orders placed Nov 1 – Dec 31, 2026 may be requested until Jan 15, 2027).</p>
       <p>
         Damage reports: within ${DAMAGE_REPORT_WINDOW_HOURS}
         hours of delivery.
@@ -931,7 +969,8 @@ async function handleSubmit(res, body, orderNumber, email) {
     const eligibility = getItemEligibility(
       item,
       returnableItems,
-      now
+      now,
+      order.createdAt
     );
 
     if (!eligibility.eligible) {
