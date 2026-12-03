@@ -415,6 +415,37 @@ const RETURNABLE_ITEMS_QUERY = `
   }
 `;
 
+// Delivery dates come from ALL fulfillments, including items already in a return.
+const ORDER_FULFILLMENTS_QUERY = `
+  query OrderFulfillments($id: ID!) {
+    order(id: $id) {
+      fulfillments(first: 50) {
+        id
+        deliveredAt
+      }
+    }
+  }
+`;
+
+const FULFILLMENT_ITEMS_QUERY = `
+  query FulfillmentItems($id: ID!, $after: String) {
+    fulfillment(id: $id) {
+      fulfillmentLineItems(first: 100, after: $after) {
+        nodes {
+          id
+          lineItem {
+            id
+          }
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
+`;
+
 const RETURN_REQUEST_MUTATION = `
   mutation ReturnRequest($input: ReturnRequestInput!) {
     returnRequest(input: $input) {
@@ -593,6 +624,44 @@ async function fetchReturnableItems(orderId) {
   return results;
 }
 
+// Returns a Map of lineItemId -> latest delivery date. For display only.
+async function fetchDeliveryDates(orderId) {
+  const data = await shopifyGraphQL(ORDER_FULFILLMENTS_QUERY, { id: orderId });
+  const fulfillments = data?.order?.fulfillments;
+
+  if (!fulfillments) {
+    throw new Error("Shopify returned an incomplete response.");
+  }
+
+  const deliveryDates = new Map();
+
+  for (const fulfillment of fulfillments) {
+    if (!fulfillment.deliveredAt) continue;
+
+    const lines = await collectPages(
+      FULFILLMENT_ITEMS_QUERY,
+      { id: fulfillment.id },
+      (result) => result?.fulfillment?.fulfillmentLineItems
+    );
+
+    for (const line of lines) {
+      const lineItemId = line.lineItem?.id;
+      if (!lineItemId) continue;
+
+      const current = deliveryDates.get(lineItemId);
+
+      if (
+        !current ||
+        new Date(fulfillment.deliveredAt).getTime() > new Date(current).getTime()
+      ) {
+        deliveryDates.set(lineItemId, fulfillment.deliveredAt);
+      }
+    }
+  }
+
+  return deliveryDates;
+}
+
 /* ============================================================
    SHARED ELIGIBILITY
    Used by BOTH lookup and submission.
@@ -655,7 +724,14 @@ function getItemEligibility(item, returnableItems, now, orderCreatedAt, timeZone
    SERIALIZATION
    ============================================================ */
 
-function serializeOrder(order, items, returnableItems, returns, timeZone) {
+function serializeOrder(
+  order,
+  items,
+  returnableItems,
+  returns,
+  timeZone,
+  deliveryDates
+) {
   const now = Date.now();
 
   return {
@@ -695,7 +771,8 @@ function serializeOrder(order, items, returnableItems, returns, timeZone) {
         returnableQuantity: eligibility.availableQuantity,
         eligible: eligibility.eligible,
         ineligibilityReason: eligibility.ineligibilityReason,
-        deliveredAt: eligibility.deliveredAt,
+        deliveredAt:
+          deliveryDates.get(item.id) || eligibility.deliveredAt,
         withinWindow: eligibility.withinWindow,
         withinDamageWindow: eligibility.withinDamageWindow,
         finalSale: eligibility.finalSale,
@@ -931,10 +1008,18 @@ async function handleLookup(res, orderNumber, email) {
   const items = await fetchOrderItems(order.id);
   const returnableItems = await fetchReturnableItems(order.id);
   const returns = await fetchExistingReturns(order.id);
+  const deliveryDates = await fetchDeliveryDates(order.id);
 
   return sendJson(res, 200, {
     ok: true,
-    order: serializeOrder(order, items, returnableItems, returns, timeZone),
+    order: serializeOrder(
+      order,
+      items,
+      returnableItems,
+      returns,
+      timeZone,
+      deliveryDates
+    ),
   });
 }
 
