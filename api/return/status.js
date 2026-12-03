@@ -738,6 +738,7 @@ function serializeOrder(
     number: order.name,
     email: order.email,
     createdAt: order.createdAt,
+    timeZone,
     financialStatus: order.displayFinancialStatus,
     fulfillmentStatus: order.displayFulfillmentStatus,
     returnStatus: order.returnStatus,
