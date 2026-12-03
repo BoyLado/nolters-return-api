@@ -7,32 +7,30 @@ import { Resend } from "resend";
    ============================================================ */
 
 const RETURN_WINDOW_DAYS = 7;
+const SHIP_BACK_WINDOW_DAYS = 7;
 const DAMAGE_REPORT_WINDOW_HOURS = 48;
 const MAX_REQUEST_ITEMS = 100;
 const MAX_BODY_BYTES = 64 * 1024;
 
 // Holiday return extension:
 // Orders placed Nov 1 - Dec 31, 2026 may be requested for return until Jan 15, 2027.
-const HOLIDAY_ORDER_START_MS = Date.parse("2026-11-01T00:00:00.000Z");
-const HOLIDAY_ORDER_END_MS = Date.parse("2026-12-31T23:59:59.999Z");
-const HOLIDAY_RETURN_DEADLINE_MS = Date.parse("2027-01-15T23:59:59.999Z");
+// These are calendar dates in the STORE's timezone (YYYY-MM-DD, inclusive).
+const HOLIDAY_ORDER_START_DATE = "2026-11-01";
+const HOLIDAY_ORDER_END_DATE = "2026-12-31";
+const HOLIDAY_RETURN_DEADLINE_DATE = "2027-01-15";
 
-const FINAL_SALE_TAGS = [
-  "final-sale",
-  "final sale",
-  "no-return",
-  "custom",
-  "engraved",
-  "personalized",
-  "customized",
-];
+// Set AUTO_APPROVE_RETURNS=false to review and approve every return manually.
+const AUTO_APPROVE_RETURNS = process.env.AUTO_APPROVE_RETURNS !== "false";
 
-const FINAL_SALE_ATTR_KEYWORDS = [
-  "engrav",
-  "personali",
-  "custom",
-  "monogram",
-];
+const RETURN_CONDITIONS =
+  "Items must be unworn, unused, in original condition, and returned with all original packaging.";
+
+// Whole words only, so tags like "customer-favorite" are not treated as final sale.
+const FINAL_SALE_TAG_PATTERN =
+  /(^|[^a-z])(final[-\s]sale|no-return|custom|customi[sz]ed|engraved|personali[sz]ed)($|[^a-z])/i;
+
+// "custom(?!er)" avoids matching attributes such as "Customer note".
+const FINAL_SALE_ATTR_PATTERN = /engrav|personali[sz]|monogram|custom(?!er)/i;
 
 const REASON_MAP = {
   "doesn't fit": "SIZE_TOO_SMALL",
@@ -91,26 +89,46 @@ function normalizeReason(value) {
   return String(value || "").trim().toLowerCase();
 }
 
-function isHolidayOrder(orderCreatedAt) {
-  if (!orderCreatedAt) return false;
-  const createdMs = new Date(orderCreatedAt).getTime();
-  if (!Number.isFinite(createdMs)) return false;
+// Returns the YYYY-MM-DD calendar date of a moment in the given timezone.
+function toLocalDate(value, timeZone) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
 
-  return createdMs >= HOLIDAY_ORDER_START_MS && createdMs <= HOLIDAY_ORDER_END_MS;
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    })
+      .formatToParts(date)
+      .map((part) => [part.type, part.value])
+  );
+
+  return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
-function getEffectiveReturnDeadlineMs(deliveredAt, orderCreatedAt) {
-  const deliveredMs = new Date(deliveredAt).getTime();
-  if (!Number.isFinite(deliveredMs)) return NaN;
+function getShipByDate(requestedAt, timeZone) {
+  const date = new Date(`${toLocalDate(requestedAt, timeZone)}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + SHIP_BACK_WINDOW_DAYS);
 
-  const standardDeadlineMs =
-    deliveredMs + RETURN_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  }).format(date);
+}
 
-  if (isHolidayOrder(orderCreatedAt)) {
-    return Math.max(standardDeadlineMs, HOLIDAY_RETURN_DEADLINE_MS);
-  }
+function isHolidayOrder(orderCreatedAt, timeZone) {
+  if (!orderCreatedAt) return false;
 
-  return standardDeadlineMs;
+  const orderDate = toLocalDate(orderCreatedAt, timeZone);
+
+  return (
+    orderDate >= HOLIDAY_ORDER_START_DATE &&
+    orderDate <= HOLIDAY_ORDER_END_DATE
+  );
 }
 
 function isWithinWindow(deliveredAt, milliseconds, now = Date.now()) {
@@ -123,19 +141,27 @@ function isWithinWindow(deliveredAt, milliseconds, now = Date.now()) {
   return elapsed >= 0 && elapsed <= milliseconds;
 }
 
-function isWithinReturnWindow(deliveredAt, now = Date.now(), orderCreatedAt = null) {
+function isWithinReturnWindow(deliveredAt, now, orderCreatedAt, timeZone) {
   if (!deliveredAt) return false;
 
   const deliveredMs = new Date(deliveredAt).getTime();
   if (!Number.isFinite(deliveredMs)) return false;
 
-  // Item must already be delivered before it can be returned.
+  // ALL orders: the item must be delivered before it can be returned.
   if (now < deliveredMs) return false;
 
-  const deadlineMs = getEffectiveReturnDeadlineMs(deliveredAt, orderCreatedAt);
-  if (!Number.isFinite(deadlineMs)) return false;
+  // Holiday orders: based on the date the order was PLACED, not delivery.
+  // They may be requested through the end of Jan 15, 2027, store time.
+  if (isHolidayOrder(orderCreatedAt, timeZone)) {
+    return toLocalDate(now, timeZone) <= HOLIDAY_RETURN_DEADLINE_DATE;
+  }
 
-  return now <= deadlineMs;
+  // All other orders: within the standard window after delivery.
+  return isWithinWindow(
+    deliveredAt,
+    RETURN_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+    now
+  );
 }
 
 function isWithinDamageWindow(deliveredAt, now) {
@@ -147,22 +173,15 @@ function isWithinDamageWindow(deliveredAt, now) {
 }
 
 function isFinalSaleItem(item) {
-  const tags = (item.product?.tags || []).map((tag) =>
-    String(tag).toLowerCase()
-  );
-
-  const tagged = tags.some((tag) =>
-    FINAL_SALE_TAGS.some((keyword) => tag.includes(keyword))
+  const tagged = (item.product?.tags || []).some((tag) =>
+    FINAL_SALE_TAG_PATTERN.test(String(tag))
   );
 
   const customized = (item.customAttributes || []).some((attribute) => {
-    const key = String(attribute.key || "").toLowerCase();
+    const key = String(attribute.key || "");
     const value = String(attribute.value || "").trim();
 
-    return (
-      value !== "" &&
-      FINAL_SALE_ATTR_KEYWORDS.some((keyword) => key.includes(keyword))
-    );
+    return value !== "" && FINAL_SALE_ATTR_PATTERN.test(key);
   });
 
   return tagged || customized;
@@ -231,6 +250,14 @@ async function readBody(req) {
 /* ============================================================
    GRAPHQL
    ============================================================ */
+
+const SHOP_TIMEZONE_QUERY = `
+  query ShopTimezone {
+    shop {
+      ianaTimezone
+    }
+  }
+`;
 
 const FIND_ORDER_QUERY = `
   query FindOrder($query: String!) {
@@ -456,6 +483,17 @@ async function collectPages(query, variables, getConnection) {
   return results;
 }
 
+async function fetchShopTimezone() {
+  const data = await shopifyGraphQL(SHOP_TIMEZONE_QUERY, {});
+  const timeZone = data?.shop?.ianaTimezone;
+
+  if (!timeZone) {
+    throw new Error("Shopify did not return the store timezone.");
+  }
+
+  return timeZone;
+}
+
 async function findOrder(orderNumber, email) {
   const data = await shopifyGraphQL(FIND_ORDER_QUERY, {
     query: `name:"${escapeSearchValue(orderNumber)}"`,
@@ -560,7 +598,7 @@ async function fetchReturnableItems(orderId) {
    Used by BOTH lookup and submission.
    ============================================================ */
 
-function getItemEligibility(item, returnableItems, now, orderCreatedAt = null) {
+function getItemEligibility(item, returnableItems, now, orderCreatedAt, timeZone) {
   const candidates = returnableItems.filter(
     (candidate) => candidate.lineItemId === item.id
   );
@@ -572,17 +610,15 @@ function getItemEligibility(item, returnableItems, now, orderCreatedAt = null) {
   );
 
   const withinWindowCandidates = candidates.filter((candidate) =>
-    isWithinReturnWindow(candidate.deliveredAt, now, orderCreatedAt)
+    isWithinReturnWindow(candidate.deliveredAt, now, orderCreatedAt, timeZone)
   );
 
-  const eligibleCandidates = isFinalSaleItem(item)
-    ? []
-    : withinWindowCandidates;
-
-  const holidayOrder = isHolidayOrder(orderCreatedAt);
+  const holidayOrder = isHolidayOrder(orderCreatedAt, timeZone);
+  const finalSale = isFinalSaleItem(item);
+  const eligibleCandidates = finalSale ? [] : withinWindowCandidates;
   let ineligibilityReason = "";
 
-  if (isFinalSaleItem(item)) {
+  if (finalSale) {
     ineligibilityReason =
       "This item is final sale or personalized and cannot be returned.";
   } else if (!candidates.length) {
@@ -607,7 +643,7 @@ function getItemEligibility(item, returnableItems, now, orderCreatedAt = null) {
     candidates: eligibleCandidates,
     availableQuantity: sumQuantity(eligibleCandidates),
     deliveredAt: deliveryDates[0] || null,
-    finalSale: isFinalSaleItem(item),
+    finalSale,
     withinWindow: withinWindowCandidates.length > 0,
     withinDamageWindow: eligibleCandidates.some((candidate) =>
       isWithinDamageWindow(candidate.deliveredAt, now)
@@ -619,7 +655,7 @@ function getItemEligibility(item, returnableItems, now, orderCreatedAt = null) {
    SERIALIZATION
    ============================================================ */
 
-function serializeOrder(order, items, returnableItems, returns) {
+function serializeOrder(order, items, returnableItems, returns, timeZone) {
   const now = Date.now();
 
   return {
@@ -642,7 +678,8 @@ function serializeOrder(order, items, returnableItems, returns) {
         item,
         returnableItems,
         now,
-        order.createdAt
+        order.createdAt,
+        timeZone
       );
 
       return {
@@ -705,6 +742,10 @@ async function createAndApproveReturn(orderId, returnLineItems) {
     throw new Error("Shopify did not return a return ID.");
   }
 
+  if (!AUTO_APPROVE_RETURNS) {
+    return { ok: true, returnData: createdReturn, autoApproved: false };
+  }
+
   // After creation succeeds, an approval failure must not tell
   // the customer to recreate the same return request.
   try {
@@ -763,6 +804,7 @@ async function sendMerchantNotification({
   returnData,
   items,
   autoApproved,
+  shipByDate,
 }) {
   const merchantEmail = process.env.MERCHANT_EMAIL;
   const fromEmail = process.env.FROM_EMAIL;
@@ -810,6 +852,7 @@ async function sendMerchantNotification({
       <p><strong>Order:</strong> ${escapeHtml(order.name)}</p>
       <p><strong>Return:</strong> ${escapeHtml(returnData.name)}</p>
       <p><strong>Customer:</strong> ${escapeHtml(order.email)}</p>
+      <p><strong>Customer must ship by:</strong> ${escapeHtml(shipByDate)}</p>
 
       <table style="width:100%;border-collapse:collapse;text-align:left;">
         <thead>
@@ -823,7 +866,8 @@ async function sendMerchantNotification({
         <tbody>${rows}</tbody>
       </table>
 
-      <p>Return window: ${RETURN_WINDOW_DAYS} days from delivery (holiday orders placed Nov 1 – Dec 31, 2026 may be requested until Jan 15, 2027).</p>
+      <p>Return window: ${RETURN_WINDOW_DAYS} days from delivery. Holiday orders placed Nov 1 – Dec 31, 2026: request by Jan 15, 2027.</p>
+      <p>${escapeHtml(RETURN_CONDITIONS)}</p>
       <p>
         Damage reports: within ${DAMAGE_REPORT_WINDOW_HOURS}
         hours of delivery.
@@ -840,6 +884,8 @@ async function sendMerchantNotification({
     `Order: ${order.name}`,
     `Return: ${returnData.name}`,
     `Customer: ${order.email}`,
+    `Customer must ship by: ${shipByDate}`,
+    RETURN_CONDITIONS,
     "",
     ...items.map(
       (item) =>
@@ -881,13 +927,14 @@ async function handleLookup(res, orderNumber, email) {
   }
 
   // Fail closed if Shopify eligibility cannot be retrieved.
+  const timeZone = await fetchShopTimezone();
   const items = await fetchOrderItems(order.id);
   const returnableItems = await fetchReturnableItems(order.id);
   const returns = await fetchExistingReturns(order.id);
 
   return sendJson(res, 200, {
     ok: true,
-    order: serializeOrder(order, items, returnableItems, returns),
+    order: serializeOrder(order, items, returnableItems, returns, timeZone),
   });
 }
 
@@ -918,6 +965,7 @@ async function handleSubmit(res, body, orderNumber, email) {
   }
 
   // Re-fetch current data. Never trust frontend eligibility.
+  const timeZone = await fetchShopTimezone();
   const orderItems = await fetchOrderItems(order.id);
   const returnableItems = await fetchReturnableItems(order.id);
   const itemsById = new Map(orderItems.map((item) => [item.id, item]));
@@ -970,7 +1018,8 @@ async function handleSubmit(res, body, orderNumber, email) {
       item,
       returnableItems,
       now,
-      order.createdAt
+      order.createdAt,
+      timeZone
     );
 
     if (!eligibility.eligible) {
@@ -1057,26 +1106,32 @@ async function handleSubmit(res, body, orderNumber, email) {
     });
   }
 
+  const shipByDate = getShipByDate(now, timeZone);
+
   try {
     await sendMerchantNotification({
       order,
       returnData: result.returnData,
       items: enrichedItems,
       autoApproved: result.autoApproved,
+      shipByDate,
     });
   } catch (error) {
     // Email failure must not invalidate an already-created return.
     console.error("Merchant notification error:", error);
   }
 
+  const statusMessage = result.autoApproved
+    ? `Return request submitted and approved. Check your approval email for return instructions, and ship your return by ${shipByDate}.`
+    : `Return request submitted. Please do not ship anything until you receive our approval email. Your return must be shipped by ${shipByDate}.`;
+
   return sendJson(res, 200, {
     ok: true,
-    message: result.autoApproved
-      ? "Return request submitted and approved. Check your email for return instructions."
-      : "Return request submitted. Our team will review it shortly.",
+    message: `${statusMessage} ${RETURN_CONDITIONS}`,
     reference: result.returnData.name || orderNumber,
     returnId: result.returnData.id,
     autoApproved: result.autoApproved,
+    shipByDate,
   });
 }
 
